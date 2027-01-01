@@ -218,8 +218,8 @@ KSU_PACKAGE_NAME ?= com.sukisu.nova
 else
 KSU_PACKAGE_NAME ?= com.sukisu.nova.pr
 endif
-KSU_EXPECTED_SIZE ?= 0x35c
-KSU_EXPECTED_HASH ?= 947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef
+KSU_EXPECTED_SIZE ?= 0x02f8
+KSU_EXPECTED_HASH ?= e719579d8add74b90dbc805111da37762076a7253a37c72492a6996c22508cf2
 
 $(info -- KernelSU Manager package name: $(KSU_PACKAGE_NAME))
 $(info -- KernelSU Manager signature size: $(KSU_EXPECTED_SIZE))
