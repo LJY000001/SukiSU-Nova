@@ -471,35 +471,45 @@ val downloadKpmTools = tasks.register("downloadKpmTools") {
         val explicitBase = System.getenv("KPM_TOOLS_BASE_URL")?.takeIf { it.isNotBlank() }
         val preferredTag = kpmPreferredReleaseTag()
         val release = if (explicitBase == null) {
-            val releases = kpmFetchReleases()
-            val needsTools = { candidate: KpmRelease ->
-                candidate.assets.containsKey("kptools-android") &&
-                    candidate.assets.containsKey("kpimg")
-            }
-            val selected = kpmSelectRelease(releases, needsTools)
-            if (selected != null && selected.tag != preferredTag && releases.hasReleaseTag(preferredTag)) {
-                logger.warn(
-                    "KPM release $preferredTag has no kptools-android/kpimg; " +
-                        "using ${selected.tag}",
-                )
-            }
-            selected
+            runCatching {
+                val releases = kpmFetchReleases()
+                val needsTools = { candidate: KpmRelease ->
+                    candidate.assets.containsKey("kptools-android") &&
+                        candidate.assets.containsKey("kpimg")
+                }
+                val selected = kpmSelectRelease(releases, needsTools)
+                if (selected != null && selected.tag != preferredTag && releases.hasReleaseTag(preferredTag)) {
+                    logger.warn(
+                        "KPM release $preferredTag has no kptools-android/kpimg; " +
+                            "using ${selected.tag}",
+                    )
+                }
+                selected
+            }.onFailure { err ->
+                logger.warn("Primary KPM release API unavailable (${err.message}); falling back to GitHub bmax121/KernelPatch 0.14.0")
+            }.getOrNull()
         } else {
             null
         }
-        val baseUrl = explicitBase ?: release?.let {
-            "https://git.nya.shirkneko.top:20003/shirkneko/SukiSU_KernelPatch_patch/releases/download/${it.tag}"
+        val githubFallbackBase = "https://github.com/bmax121/KernelPatch/releases/download/0.14.0"
+        val (kptoolsUrl, kpimgUrl, sourceDesc) = when {
+            explicitBase != null -> Triple(
+                "$explicitBase/kptools-android",
+                "$explicitBase/kpimg",
+                "explicit KPM tools base URL $explicitBase",
+            )
+            release != null -> Triple(
+                release.assets.getValue("kptools-android").url,
+                release.assets.getValue("kpimg").url,
+                "KPM tools from release ${release.tag}",
+            )
+            else -> Triple(
+                "$githubFallbackBase/kptools-android",
+                "$githubFallbackBase/kpimg-android",
+                "fallback KPM tools from $githubFallbackBase",
+            )
         }
-        check(baseUrl != null) {
-            "No KPM release contains both kptools-android and kpimg (preferred tag: $preferredTag)"
-        }
-        logger.lifecycle(
-            if (release != null) "Using KPM tools from release ${release.tag}"
-            else "Using explicit KPM tools base URL $baseUrl",
-        )
-
-        val kptoolsUrl = release?.assets?.get("kptools-android")?.url ?: "$baseUrl/kptools-android"
-        val kpimgUrl = release?.assets?.get("kpimg")?.url ?: "$baseUrl/kpimg"
+        logger.lifecycle("Using $sourceDesc")
 
         // Download both files from the same latest release before publishing
         // either output; a partial release cannot leave a mixed tool pair.
@@ -644,7 +654,11 @@ val bundleKpmModules = tasks.register("bundleKpmModules") {
             return@doLast
         }
 
-        val releases = kpmFetchReleases()
+        val releases = runCatching { kpmFetchReleases() }
+            .onFailure { err ->
+                logger.warn("KPM module release API unavailable (${err.message}); skipping bundled kpm.ko download")
+            }
+            .getOrDefault(emptyList())
         val latest = releases.firstOrNull()
         val preferredTag = kpmPreferredReleaseTag()
         val release = kpmSelectRelease(releases) { candidate ->

@@ -1,23 +1,93 @@
 name: Release
 
-# Assembles a release: kernel modules, ksuinit, ksud, the manager APK, then the
-# publish step. Each stage is its own workflow so any of them can be dispatched
-# alone. All of them write to /ci/runs/<run_id>/<artifact> on the runner host, and
-# a stage can reuse an earlier result by dispatching the workflow that needs it
-# with artifacts_run=<id>.
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      artifacts_run:
-        description: 'Reuse ksud/LKM/ksuinit from this run id (empty = build them)'
-        required: false
-        default: ''
-        type: string
+
+permissions:
+  contents: write
 
 jobs:
+  generate-key:
+    runs-on: ubuntu-latest
+    outputs:
+      expected_size: ${{ steps.extract.outputs.expected_size }}
+      expected_hash: ${{ steps.extract.outputs.expected_hash }}
+      keystore: ${{ steps.gen.outputs.keystore }}
+      keystore_password: ${{ steps.gen.outputs.keystore_password }}
+      key_password: ${{ steps.gen.outputs.key_password }}
+    steps:
+      - name: Prepare signing key
+        id: gen
+        env:
+          PROD_KEYSTORE: ${{ vars.KEYSTORE || secrets.KEYSTORE }}
+          PROD_KEY_ALIAS: ${{ vars.KEY_ALIAS || secrets.KEY_ALIAS }}
+        run: |
+          set -eu
+          if [ -n "$PROD_KEYSTORE" ]; then
+            echo "$PROD_KEYSTORE" | base64 -d > signing-key.jks
+            echo "alias=$PROD_KEY_ALIAS" >> "$GITHUB_OUTPUT"
+            echo "store_file=signing-key.jks" >> "$GITHUB_OUTPUT"
+            echo "use_prod=true" >> "$GITHUB_OUTPUT"
+            echo "keystore=" >> "$GITHUB_OUTPUT"
+            echo "keystore_password=" >> "$GITHUB_OUTPUT"
+            echo "key_password=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          KEYSTORE_PASSWORD=$(openssl rand -hex 32)
+          KEY_PASSWORD=$(openssl rand -hex 32)
+          keytool -genkeypair \
+            -alias pr-key \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 3650 \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -keypass "$KEY_PASSWORD" \
+            -dname "CN=SukiSU Nova Fork Release" \
+            -storetype JKS \
+            -keystore pr-key.jks
+
+          {
+            echo "alias=pr-key"
+            echo "store_file=pr-key.jks"
+            echo "use_prod=false"
+            echo "keystore=$(base64 -w 0 pr-key.jks)"
+            echo "keystore_password=$KEYSTORE_PASSWORD"
+            echo "key_password=$KEY_PASSWORD"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Extract certificate hash and size
+        id: extract
+        env:
+          STORE_FILE: ${{ steps.gen.outputs.store_file }}
+          KEY_ALIAS: ${{ steps.gen.outputs.alias }}
+          USE_PROD: ${{ steps.gen.outputs.use_prod }}
+          PROD_STORE_PASS: ${{ vars.KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          TEMP_STORE_PASS: ${{ steps.gen.outputs.keystore_password }}
+        run: |
+          set -eu
+          STORE_PASS="$TEMP_STORE_PASS"
+          if [ "$USE_PROD" = "true" ]; then
+            STORE_PASS="$PROD_STORE_PASS"
+          fi
+
+          keytool -exportcert \
+            -alias "$KEY_ALIAS" \
+            -keystore "$STORE_FILE" \
+            -storepass "$STORE_PASS" \
+            -file cert.der
+
+          SIZE_DEC=$(stat -c%s cert.der)
+          SIZE_HEX=$(printf '0x%04x' "$SIZE_DEC")
+          HASH=$(sha256sum cert.der | awk '{print $1}')
+
+          {
+            echo "expected_size=$SIZE_HEX"
+            echo "expected_hash=$HASH"
+          } >> "$GITHUB_OUTPUT"
 
   determine-version:
     runs-on: ubuntu-latest
@@ -25,42 +95,25 @@ jobs:
       version_code: ${{ steps.version.outputs.version_code }}
     steps:
       - name: Checkout
-        env:
-          TOKEN: ${{ secrets.CHECKOUT_TOKEN || vars.CHECKOUT_TOKEN || secrets.GITHUB_TOKEN }}
-        run: /ci/tools/bin/ci-checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Calculate version code
         id: version
         run: |
           set -eux
-          COMMIT_COUNT=$(git rev-list --count refs/remotes/origin/main)
+          COMMIT_COUNT=$(git rev-list --count HEAD)
           VERSION_CODE=$((30000 + COMMIT_COUNT + 996))
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-          echo "KernelSU version code: $VERSION_CODE (main commits: $COMMIT_COUNT)"
-
-      # See the note in ci.yml: Forgejo draws no job graph, so it goes in the
-      # summary, where Mermaid is rendered.
-      - name: Write the pipeline graph
-        run: |
-          set -eux
-          . "${GITHUB_WORKSPACE}/.github/scripts/ci/common.sh"
-          ci_summary_graph "发布流水线" \
-            determine-version:build-lkm \
-            build-lkm:build-ksud \
-            build-ksuinit:build-ksud \
-            build-builtzygisk:build-ksud \
-            build-ksud:manager \
-            manager:publish \
-            build-lkm:assemble \
-            build-ksuinit:assemble \
-            build-ksud:assemble \
-            manager:assemble \
-            assemble:publish-release
+          echo "SukiSU Nova version code: $VERSION_CODE (commits: $COMMIT_COUNT)"
 
   build-lkm:
-    needs: [determine-version]
+    needs: [generate-key, determine-version]
     uses: ./.github/workflows/build-lkm.yml
     with:
+      expected_size: ${{ needs.generate-key.outputs.expected_size }}
+      expected_hash: ${{ needs.generate-key.outputs.expected_hash }}
       version_code: ${{ needs.determine-version.outputs.version_code }}
       release_build: true
     secrets: inherit
@@ -83,64 +136,72 @@ jobs:
     secrets: inherit
 
   manager:
-    needs: build-ksud
+    needs: [generate-key, build-ksud]
     uses: ./.github/workflows/manager.yml
     with:
-      artifacts_run: ''
+      keystore: ${{ needs.generate-key.outputs.keystore }}
+      keystore_password: ${{ needs.generate-key.outputs.keystore_password }}
+      key_password: ${{ needs.generate-key.outputs.key_password }}
+      is_pr_build: false
       release_build: true
     secrets: inherit
 
-  publish:
-    needs: manager
-    uses: ./.github/workflows/publish.yml
-    with:
-      release_upload: true
-    secrets: inherit
-
-  assemble:
-    needs: [build-lkm, build-ksuinit, build-ksud, manager]
+  release:
+    needs: [generate-key, build-lkm, build-ksuinit, build-ksud, manager]
     runs-on: ubuntu-latest
-    env:
-      # Artifacts travel through Codeberg; without a token they stay on /ci only.
-      CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
-      CODEBERG_REPO: ${{ vars.CODEBERG_REPO || 'zako_nya/SukiSU' }}
-      CODEBERG_ARTIFACT_REPO: ${{ vars.CODEBERG_ARTIFACT_REPO || 'zako_nya/SukiSU-CI' }}
-      CODEBERG_ARTIFACT_TOKEN: ${{ secrets.CODEBERG_ARTIFACT_TOKEN || secrets.CODEBERG_TOKEN }}
     steps:
       - name: Checkout
-        env:
-          TOKEN: ${{ secrets.CHECKOUT_TOKEN || vars.CHECKOUT_TOKEN || secrets.GITHUB_TOKEN }}
-        run: /ci/tools/bin/ci-checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - name: Provide node and the action sources
-        run: |
-          set -eux
-          . "${GITHUB_WORKSPACE}/.github/scripts/ci/common.sh"
-          ci_provide_node
-      - name: Download the build artifacts
-        id: download_build
-        continue-on-error: true
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -eux
-          . "${GITHUB_WORKSPACE}/.github/scripts/ci/common.sh"
-          ci_download_all_artifacts "${GITHUB_WORKSPACE}/artifacts"
-
-      - name: Download the build artifacts (Forgejo fallback)
-        if: steps.download_build.outcome == 'failure'
-        uses: ./.ci-actions/download-artifact
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
-      - name: Pack the release files
+      - name: Prepare signing inputs
+        env:
+          EPHEMERAL_KEYSTORE: ${{ needs.generate-key.outputs.keystore }}
+          EPHEMERAL_KEYSTORE_PASSWORD: ${{ needs.generate-key.outputs.keystore_password }}
+          EPHEMERAL_KEY_PASSWORD: ${{ needs.generate-key.outputs.key_password }}
+          PROD_KEYSTORE: ${{ vars.KEYSTORE || secrets.KEYSTORE }}
+          PROD_KEY_ALIAS: ${{ vars.KEY_ALIAS || secrets.KEY_ALIAS }}
+          PROD_KEYSTORE_PASSWORD: ${{ vars.KEYSTORE_PASSWORD || secrets.KEYSTORE_PASSWORD }}
+          PROD_KEY_PASSWORD: ${{ vars.KEY_PASSWORD || secrets.KEY_PASSWORD }}
         run: |
-          set -eux
+          set -eu
+          if [ -n "$EPHEMERAL_KEYSTORE" ]; then
+            echo "$EPHEMERAL_KEYSTORE" | base64 -d > pr-key.jks
+            echo "SIGN_KEYSTORE_FILE=pr-key.jks" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_ALIAS=pr-key" >> "$GITHUB_ENV"
+            echo "SIGN_KEYSTORE_PASSWORD=$EPHEMERAL_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASSWORD=$EPHEMERAL_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            test -n "$PROD_KEYSTORE"
+            echo "$PROD_KEYSTORE" | base64 -d > key.jks
+            echo "SIGN_KEYSTORE_FILE=key.jks" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_ALIAS=$PROD_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "SIGN_KEYSTORE_PASSWORD=$PROD_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "SIGN_KEY_PASSWORD=$PROD_KEY_PASSWORD" >> "$GITHUB_ENV"
+          fi
+
+      - name: Pack release files
+        run: |
+          set -eu
           out="$GITHUB_WORKSPACE/release"
           rm -rf "$out"
-          mkdir -p "$out" "$out/lkm" "$out/ksud" "$out/ksuinit"
+          mkdir -p "$out/manager" "$out/lkm" "$out/ksud" "$out/ksuinit"
 
-          cp -f artifacts/sukisu-manager/*.apk "$out"/ 2>/dev/null || true
+          apk="$(find artifacts/sukisu-manager -type f -name '*.apk' | head -n 1)"
+          test -n "$apk"
+          python3 split_apk_by_arch.py \
+            -i "$apk" \
+            -o "$out/manager" \
+            -K "$SIGN_KEYSTORE_FILE" \
+            -A "$SIGN_KEY_ALIAS" \
+            -P "$SIGN_KEYSTORE_PASSWORD" \
+            -S "$SIGN_KEY_PASSWORD"
 
           for d in artifacts/*-android*-lkm; do
             [ -d "$d" ] || continue
@@ -150,140 +211,22 @@ jobs:
 
           for d in artifacts/ksud-*; do
             [ -d "$d" ] || continue
-            cp -f "$d"/ksud* "$out/ksud/$(basename "$d")" 2>/dev/null || true
+            cp -f "$d"/ksud "$out/ksud/$(basename "$d")"
           done
 
           for d in artifacts/ksuinit-*; do
             [ -d "$d" ] || continue
-            cp -f "$d"/ksuinit "$out/ksuinit/$(basename "$d")" 2>/dev/null || true
+            cp -f "$d"/ksuinit "$out/ksuinit/$(basename "$d")"
           done
 
-          # Flat release assets: the payload names repeat across architectures,
-          # so they are prefixed instead of kept in per-arch directories.
-          for d in artifacts/builtzygisk-*; do
-            [ -d "$d" ] || continue
-            arch="${d##*builtzygisk-}"
-            [ -d "$d/$arch" ] && d="$d/$arch"
-            for f in "$d"/*; do
-              [ -f "$f" ] || continue
-              cp -f "$f" "$out/zygisk-${arch}-$(basename "$f")"
-            done
-          done
+          ls -lhR "$out"
 
-          find "$out" -type f | sort
-          test -n "$(ls -A "$out")"
-          echo "release files collected in ${out}"
-
-      - name: Upload the release to Codeberg
-        if: github.ref_type == 'tag'
-        env:
-          CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
-          CODEBERG_REPO: ${{ vars.CODEBERG_REPO || 'zako_nya/SukiSU' }}
-          CODEBERG_TAG: ${{ github.ref_name }}
-          CODEBERG_NAME: ${{ github.ref_name }}
-          CODEBERG_ASSETS_DIR: release
-          CODEBERG_BODY_FILE: release/notes.md
-          CODEBERG_PRERELEASE: "false"
-          # Reads the description written on the release page before the tag
-          # was pushed, so the Codeberg release carries the same text.
-          API_TOKEN: ${{ secrets.RELEASE_API_TOKEN || vars.RELEASE_API_TOKEN || secrets.GITHUB_TOKEN }}
-        run: |
-          set -eu
-          # The description written on the release page is what people came to
-          # read, so it goes first and CI appends its own part below a separator.
-          manual=""
-          site="${FORGEJO_PUBLIC_URL:-https://git.nya.shirkneko.top:20003}"
-          api="${site}/api/v1/repos/${GITHUB_REPOSITORY}"
-          if curl -sS --connect-timeout 10 --max-time 30 -f \
-            -H "Authorization: token ${API_TOKEN}" \
-            "$api/releases/tags/${GITHUB_REF_NAME}" -o /tmp/rel.json 2>/dev/null; then
-            manual="$(jq -r '.body // ""' /tmp/rel.json)"
-            # Keep only the hand-written part: everything above the separator.
-            manual="${manual%%$'\n---\n'*}"
-            while [ -n "$manual" ] && [ "${manual%$'\n'}" != "$manual" ]; do
-              manual="${manual%$'\n'}"
-            done
-          fi
-          {
-            if [ -n "$manual" ]; then
-              printf '%s\n\n---\n\n' "$manual"
-            fi
-            echo "# ${GITHUB_REF_NAME}"
-            echo
-            echo "Release build for \`${GITHUB_SHA}\`."
-            echo
-            echo "## Latest commit"
-            echo
-            echo '```'
-            git log -1 --format='%B'
-            echo '```'
-          } > release/notes.md
-          bash .github/scripts/ci/codeberg-release.sh
-
-      # Telegram is delivered from the runner: the APKs are already in this
-      # workspace, so nothing has to be fetched back from Codeberg first.
-      - name: Upload to Telegram
-        if: github.ref_type == 'tag'
-        continue-on-error: true
-        timeout-minutes: 20
-        env:
-          TELEGRAM_APK_DIR: release
-          TITLE: Release
-          MESSAGE_THREAD_ID: ${{ vars.MESSAGE_RELEASES_THREAD_ID }}
-          BOT_TOKEN: ${{ vars.BOT_TOKEN || secrets.BOT_TOKEN }}
-          CHAT_ID: ${{ vars.CHAT_ID || secrets.CHAT_ID }}
-          TG_API_BASE: ${{ vars.TG_API_BASE || 'https://api.telegram.org' }}
-          GITHUB_EVENT: ${{ toJson(github.event) }}
-          RUN_URL: https://git.nya.shirkneko.top:20003/${{ github.repository }}/actions/runs/${{ github.run_number || github.run_id }}
-          BRANCH: ${{ github.ref_name }}
-        run: bash .github/scripts/ci/telegram-upload.sh
-
-      - name: Store the release bundle for LAN handoff
-        run: |
-          set -eux
-          . "${GITHUB_WORKSPACE}/.github/scripts/ci/common.sh"
-          ci_artifact_put release "${GITHUB_WORKSPACE}/release/"
-
-  # A tag push publishes every release file as an asset of the tag's Codeberg
-  # release: the kernel modules, ksud, ksuinit and the manager APK. Asset names
-  # are flat, so the files are named uniquely at packing time; the Forgejo
-  # release page only links to the Codeberg one.
-      - name: Write the job summary
-        env:
-          CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
-          CODEBERG_REPO: ${{ vars.CODEBERG_REPO || 'zako_nya/SukiSU' }}
-        run: |
-          set -eux
-          . "${GITHUB_WORKSPACE}/.github/scripts/ci/common.sh"
-          ci_summary_release "发行文件" "${GITHUB_REF_NAME}" release
-
-  publish-release:
-    needs: [assemble]
-    runs-on: ubuntu-latest
-    steps:
-      # The release step calls .github/scripts/ci/forgejo-release.sh, so this job
-      # needs the tree as well; it used to be one inline curl block.
-      - name: Checkout
-        env:
-          TOKEN: ${{ secrets.CHECKOUT_TOKEN || vars.CHECKOUT_TOKEN || secrets.GITHUB_TOKEN }}
-        run: /ci/tools/bin/ci-checkout
-
-      # Nothing is uploaded here any more: the files are Codeberg release
-      # assets, so this job only points the Forgejo release page at them.
-      - name: Point the release page at the Codeberg assets
-        if: github.ref_type == 'tag'
-        env:
-          # Dedicated token with write:repository. The built-in GITHUB_TOKEN is
-          # only a fallback: it may lack release permissions on this instance.
-          API_TOKEN: ${{ secrets.RELEASE_API_TOKEN || vars.RELEASE_API_TOKEN || secrets.GITHUB_TOKEN }}
-          CODEBERG_REPO: ${{ vars.CODEBERG_REPO || 'zako_nya/SukiSU' }}
-          CODEBERG_WEB: ${{ vars.CODEBERG_WEB || 'https://codeberg.org' }}
-        run: |
-          set -eu
-          export RELEASE_TAG="${GITHUB_REF_NAME}"
-          export RELEASE_NAME="${GITHUB_REF_NAME}"
-          export RELEASE_PRERELEASE=false
-          RELEASE_BODY="$(printf 'Release files built by CI.\n\n下载 / Download: %s/%s/releases/tag/%s\n' \
-            "$CODEBERG_WEB" "$CODEBERG_REPO" "$GITHUB_REF_NAME")"
-          export RELEASE_BODY
-          bash .github/scripts/ci/forgejo-release.sh
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            release/manager/*.apk
+            release/lkm/lkm-*_kernelsu.ko
+            release/ksud/ksud-*
+            release/ksuinit/*
